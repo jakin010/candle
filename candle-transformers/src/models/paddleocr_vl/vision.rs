@@ -165,12 +165,16 @@ impl PatchEmbedding {
             return Ok(result);
         }
 
-        // Reshape position embedding to (base_h, base_w, hidden)
-        let pos_embed = self.position_embedding.to_dtype(DType::F32)?.reshape((
-            base_h,
-            base_w,
-            self.hidden_size,
-        ))?;
+        // The base grid, (base_h, base_w, hidden) row-major, copied to the
+        // host once: reading it a row at a time would sync with the device
+        // four times per output position.
+        let hidden = self.hidden_size;
+        let pos_embed: Vec<f32> = self
+            .position_embedding
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        let at = |y: usize, x: usize| &pos_embed[(y * base_w + x) * hidden..][..hidden];
 
         // Compute scale factors (align_corners=False style)
         let scale_h = base_h as f64 / target_h as f64;
@@ -204,13 +208,13 @@ impl PatchEmbedding {
                 let w11 = fy * fx;
 
                 // Get the 4 corner embeddings
-                let e00: Vec<f32> = pos_embed.i((sy0, sx0))?.to_vec1()?;
-                let e01: Vec<f32> = pos_embed.i((sy0, sx1))?.to_vec1()?;
-                let e10: Vec<f32> = pos_embed.i((sy1, sx0))?.to_vec1()?;
-                let e11: Vec<f32> = pos_embed.i((sy1, sx1))?.to_vec1()?;
+                let e00 = at(sy0, sx0);
+                let e01 = at(sy0, sx1);
+                let e10 = at(sy1, sx0);
+                let e11 = at(sy1, sx1);
 
                 // Interpolate each dimension
-                for d in 0..self.hidden_size {
+                for d in 0..hidden {
                     let val = w00 * e00[d] + w01 * e01[d] + w10 * e10[d] + w11 * e11[d];
                     output_data.push(val);
                 }
@@ -538,15 +542,19 @@ impl VisionAttention {
                 let k = k_chunk.unsqueeze(0)?;
                 let v = v_chunk.unsqueeze(0)?;
 
-                // Use chunked attention with online softmax for memory efficiency.
-                // For small sequences (<= 512), falls back to standard attention.
-                // For large sequences (14K+ patches), uses tiled computation to avoid OOM.
-                chunked_attention(&q, &k, &v, self.scale)?
+                // On Metal, the fused attention kernel: one pass that never
+                // materializes the (seq × seq) scores. Elsewhere, chunked
+                // attention with online softmax for memory efficiency: for
+                // small sequences (<= 512) standard attention, for large
+                // ones (14K+ patches) tiles, to avoid OOM.
+                if q.device().is_metal() {
+                    candle_nn::ops::sdpa(&q, &k, &v, None, false, self.scale as f32, 1.0)?
+                } else {
+                    chunked_attention(&q, &k, &v, self.scale)?
+                }
             };
 
             chunk_out = chunk_out.squeeze(0)?.transpose(0, 1)?;
-            // Synchronize GPU before CPU accesses tensor data (critical for Metal correctness)
-            chunk_out.device().synchronize()?;
             chunk_out = chunk_out.reshape((len, self.num_heads * self.head_dim))?;
             outputs.push(chunk_out.to_dtype(xs.dtype())?);
         }

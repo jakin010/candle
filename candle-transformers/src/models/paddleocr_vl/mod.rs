@@ -192,28 +192,42 @@ impl PaddleOCRVLModel {
                 merged_grid_w = (grid_thw_vec[2] as usize) / spatial_merge_size;
             }
 
-            // Find image token positions and replace with image embeddings
-            let input_ids_flat = input_ids.flatten_all()?;
-            let input_ids_vec = input_ids_flat.to_vec1::<u32>()?;
-
-            let mut image_offset = 0usize;
+            // Replace the image tokens' embeddings with the image embeddings,
+            // in order: each run of image tokens takes the next rows of
+            // `image_embeds`, copied in one piece (a row at a time would copy
+            // the whole sequence once per image token).
+            let input_ids_vec = input_ids.flatten_all()?.to_vec1::<u32>()?;
             let num_image_tokens = image_embeds.dim(0)?;
-
+            let mut image_offset = 0usize;
+            let mut rows = Vec::with_capacity(batch_size);
             for batch in 0..batch_size {
-                for pos in 0..seq_len {
-                    let idx = batch * seq_len + pos;
-                    if input_ids_vec[idx] == self.image_token_id && image_offset < num_image_tokens
-                    {
-                        // Replace this token's embedding with image embedding
-                        let img_emb = image_embeds.i(image_offset)?.unsqueeze(0)?.unsqueeze(0)?;
-                        input_embeds = input_embeds.slice_assign(
-                            &[batch..batch + 1, pos..pos + 1, 0..hidden_dim],
-                            &img_emb,
-                        )?;
-                        image_offset += 1;
+                let ids = &input_ids_vec[batch * seq_len..(batch + 1) * seq_len];
+                let text = input_embeds.i(batch)?;
+                let mut pieces = Vec::new();
+                let mut pos = 0;
+                while pos < seq_len {
+                    let is_image = |p: usize| ids[p] == self.image_token_id;
+                    let start = pos;
+                    if is_image(pos) && image_offset < num_image_tokens {
+                        while pos < seq_len
+                            && is_image(pos)
+                            && image_offset + (pos - start) < num_image_tokens
+                        {
+                            pos += 1;
+                        }
+                        pieces.push(image_embeds.narrow(0, image_offset, pos - start)?);
+                        image_offset += pos - start;
+                    } else {
+                        while pos < seq_len && !(is_image(pos) && image_offset < num_image_tokens) {
+                            pos += 1;
+                        }
+                        pieces.push(text.narrow(0, start, pos - start)?);
                     }
                 }
+                rows.push(Tensor::cat(&pieces, 0)?);
             }
+            input_embeds = Tensor::stack(&rows, 0)?;
+            debug_assert_eq!(input_embeds.dims3()?.2, hidden_dim);
 
             // Use M-RoPE with 3D position IDs for prefill with vision tokens
             let position_ids = compute_mrope_position_ids(
