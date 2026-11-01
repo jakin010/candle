@@ -1165,6 +1165,10 @@ impl TextModel {
             .to_dtype(self.dtype)
     }
 
+    /// Positions [`Self::forward_embeds_with_mrope`] projects onto the
+    /// vocabulary; the last one's logits are returned.
+    const LAST_ROWS: usize = 32;
+
     /// Forward pass with embeddings using 3D M-RoPE.
     ///
     /// This method is used for all forward passes (both prefill and generation).
@@ -1187,12 +1191,20 @@ impl TextModel {
             xs = layer.forward_with_mrope(&xs, attention_mask.as_ref(), position_ids)?;
         }
 
-        xs = xs.apply(&self.norm)?;
-
-        // Only compute logits for last token
-        self.lm_head
-            .forward(&xs)?
-            .i((.., seq_len - 1, ..))?
+        // Only the last position's logits are used, so normalize and project
+        // only the last few positions (both work per position) instead of the
+        // whole prompt onto the 103k-entry vocabulary. A few, not one: a
+        // single row takes the matrix-vector kernels, whose sums run in
+        // another order, so its logits would move in the last digits; with
+        // several rows the last one is bit-identical to projecting them all.
+        // Contiguous, so the norm takes its fused kernel as before (a no-op
+        // for a batch of one).
+        let rows = Self::LAST_ROWS.min(seq_len);
+        xs.narrow(1, seq_len - rows, rows)?
+            .contiguous()?
+            .apply(&self.norm)?
+            .apply(&self.lm_head)?
+            .i((.., rows - 1, ..))?
             .contiguous()
     }
 
