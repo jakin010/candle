@@ -9,6 +9,7 @@ use crate::{
 };
 use objc2::available;
 use objc2::rc::Retained;
+use objc2_metal::MTLLanguageVersion;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -189,11 +190,27 @@ impl Kernels {
     }
 }
 
+/// The Metal shading language version the kernels are compiled for.
+///
+/// Pinned rather than left to the OS, which picks its newest version, so a
+/// macOS update cannot change the compiled kernels. Only macOS 26 and later
+/// can compile it; older systems keep their own default.
+pub const METAL_LANGUAGE_VERSION: MTLLanguageVersion = MTLLanguageVersion::Version4_0;
+
+/// Whether the kernels are compiled with fast math: `CANDLE_METAL_ENABLE_FAST_MATH`,
+/// on by default.
+pub fn fast_math_enabled() -> bool {
+    get_env_bool("CANDLE_METAL_ENABLE_FAST_MATH", true)
+}
+
 fn get_compile_options() -> Retained<MTLCompileOptions> {
     let compile_options = MTLCompileOptions::new();
     //unsafe { compile_options.setEnableLogging(true) };
+    if available!(macos = 26, ios = 26) {
+        compile_options.setLanguageVersion(METAL_LANGUAGE_VERSION);
+    }
 
-    let fast_math_enabled = get_env_bool("CANDLE_METAL_ENABLE_FAST_MATH", true);
+    let fast_math_enabled = fast_math_enabled();
     // Ref availability:
     // https://developer.apple.com/documentation/metal/mtlcompileoptions/mathmode
     if available!(macos = 15, ios = 18) {
@@ -216,6 +233,22 @@ fn get_compile_options() -> Retained<MTLCompileOptions> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn compile_options_use_the_exported_language_version_and_fast_math() {
+        let options = get_compile_options();
+        if available!(macos = 26, ios = 26) {
+            assert_eq!(options.languageVersion(), METAL_LANGUAGE_VERSION);
+        }
+        if available!(macos = 15, ios = 18) {
+            let expected = if fast_math_enabled() {
+                MTLMathMode::Fast
+            } else {
+                MTLMathMode::Relaxed
+            };
+            assert_eq!(options.mathMode(), expected);
+        }
+    }
 
     #[test]
     fn concurrent_cache_loads_insert_once() {
