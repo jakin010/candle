@@ -239,7 +239,8 @@ impl DebertaV2Embeddings {
         let mut embeddings = input_embeds;
 
         if self.config.position_biased_input {
-            embeddings = embeddings.add(&position_embeddings)?;
+            // Position ids are [1, seq]: broadcast them over the batch.
+            embeddings = embeddings.broadcast_add(&position_embeddings)?;
         }
 
         if self.config.type_vocab_size > 0 {
