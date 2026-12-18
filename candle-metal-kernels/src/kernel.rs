@@ -193,8 +193,8 @@ impl Kernels {
 /// The Metal shading language version the kernels are compiled for.
 ///
 /// Pinned rather than left to the OS, which picks its newest version, so a
-/// macOS update cannot change the compiled kernels. Compiling for it needs
-/// macOS 26 or later.
+/// macOS update cannot change the compiled kernels. Only macOS 26 and later
+/// can compile it; older systems keep their own default.
 pub const METAL_LANGUAGE_VERSION: MTLLanguageVersion = MTLLanguageVersion::Version4_0;
 
 /// Whether the kernels are compiled with fast math: `CANDLE_METAL_ENABLE_FAST_MATH`,
@@ -206,7 +206,9 @@ pub fn fast_math_enabled() -> bool {
 fn get_compile_options() -> Retained<MTLCompileOptions> {
     let compile_options = MTLCompileOptions::new();
     //unsafe { compile_options.setEnableLogging(true) };
-    compile_options.setLanguageVersion(METAL_LANGUAGE_VERSION);
+    if available!(macos = 26, ios = 26) {
+        compile_options.setLanguageVersion(METAL_LANGUAGE_VERSION);
+    }
 
     let fast_math_enabled = fast_math_enabled();
     // Ref availability:
@@ -235,7 +237,9 @@ mod tests {
     #[test]
     fn compile_options_use_the_exported_language_version_and_fast_math() {
         let options = get_compile_options();
-        assert_eq!(options.languageVersion(), METAL_LANGUAGE_VERSION);
+        if available!(macos = 26, ios = 26) {
+            assert_eq!(options.languageVersion(), METAL_LANGUAGE_VERSION);
+        }
         if available!(macos = 15, ios = 18) {
             let expected = if fast_math_enabled() {
                 MTLMathMode::Fast
