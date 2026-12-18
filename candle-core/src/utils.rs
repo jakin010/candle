@@ -371,12 +371,29 @@ pub fn with_threadpool<F: FnOnce() -> R + Send, R: Send>(f: F) -> R {
     candle_pool().install(f)
 }
 
-pub fn init_global_threadpool() {
+static GLOBAL_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Builds rayon's global pool with `threads` threads (at least one).
+///
+/// Once it is built, `get_num_threads` returns `threads`. If the global pool
+/// already exists, nothing changes. Pass `num_threads_from_env()` for the
+/// count candle picks by itself.
+pub fn init_global_threadpool(threads: usize) {
     set_thread_affinity();
-    let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(get_num_threads())
+    let threads = threads.max(1);
+    let built = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
         .start_handler(|_| set_thread_affinity())
         .build_global();
+    if built.is_ok() {
+        let _ = GLOBAL_THREADS.set(threads);
+    }
+}
+
+/// The thread count candle uses when `init_global_threadpool` has not set
+/// one: `RAYON_NUM_THREADS`, or else the cores this process may use.
+pub fn num_threads_from_env() -> usize {
+    rayon_num_threads()
 }
 
 fn default_num_threads() -> usize {
@@ -425,12 +442,15 @@ fn candle_num_threads() -> usize {
         .ok()
         .and_then(|s| usize::from_str(&s).ok())
         .filter(|nt| nt > &0)
-        .unwrap_or_else(rayon_num_threads)
+        .unwrap_or_else(get_num_threads)
 }
 
 pub fn get_num_threads() -> usize {
-    // Respond to the same environment variable as rayon.
-    rayon_num_threads()
+    match GLOBAL_THREADS.get() {
+        Some(&threads) => threads,
+        // Respond to the same environment variable as rayon.
+        None => rayon_num_threads(),
+    }
 }
 
 /// On Apple Silicon: P-core count via `hw.perflevel0.logicalcpu`.
