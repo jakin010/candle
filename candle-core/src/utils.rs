@@ -397,13 +397,11 @@ pub fn num_threads_from_env() -> usize {
 }
 
 fn default_num_threads() -> usize {
-    // Every matmul asks for the thread count, and on Linux the core count comes
-    // from parsing /proc/cpuinfo, so compute it once.
-    static DEFAULT: OnceLock<usize> = OnceLock::new();
-    *DEFAULT.get_or_init(detect_num_threads)
+    static NUM_THREADS: OnceLock<usize> = OnceLock::new();
+    *NUM_THREADS.get_or_init(detect_default_num_threads)
 }
 
-fn detect_num_threads() -> usize {
+fn detect_default_num_threads() -> usize {
     let physical = {
         #[cfg(target_os = "macos")]
         {
